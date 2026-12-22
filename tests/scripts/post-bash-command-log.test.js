@@ -5,7 +5,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const scriptPath = path.join(__dirname, '..', '..', 'scripts', 'hooks', 'post-bash-command-log.js');
-const { sanitizeCommand } = require(scriptPath);
+const { LOG_MAX_BYTES, sanitizeCommand } = require(scriptPath);
 
 function test(name, fn) {
   try {
@@ -29,6 +29,15 @@ function runHook(mode, payload, homeDir) {
       USERPROFILE: homeDir,
     },
   });
+}
+
+function readLogSnapshot(filename) {
+  const descriptor = fs.openSync(filename, 'r');
+  try {
+    return { content: fs.readFileSync(descriptor, 'utf8'), stat: fs.fstatSync(descriptor) };
+  } finally {
+    fs.closeSync(descriptor);
+  }
 }
 
 let passed = 0;
@@ -264,6 +273,59 @@ if (
 else failed++;
 
 if (
+  test('sanitizeCommand redacts names that carry the credential word inside', () => {
+    const cases = [
+      [`AWS_SECRET_ACCESS_KEY=${FAKE_VALUE} aws s3 ls`, 'AWS_SECRET_ACCESS_KEY=<REDACTED> aws s3 ls'],
+      [`export STRIPE_SECRET_KEY="${FAKE_VALUE}"`, 'export STRIPE_SECRET_KEY=<REDACTED>'],
+      [`NPM_TOKEN=${FAKE_VALUE} npm publish`, 'NPM_TOKEN=<REDACTED> npm publish'],
+      [`ACCESS_TOKENS=${FAKE_VALUE} ./deploy.sh`, 'ACCESS_TOKENS=<REDACTED> ./deploy.sh'],
+      // Only a plain number after a limit such as `max_tokens` is a count.
+      [`BOT_TOKENS=123456:${FAKE_VALUE} ./bot.sh`, 'BOT_TOKENS=<REDACTED> ./bot.sh'],
+      ['GITLAB_TOKEN=12345678 glab ci list', 'GITLAB_TOKEN=<REDACTED> glab ci list'],
+      ['ACCESS_TOKENS=123456 ./deploy.sh', 'ACCESS_TOKENS=<REDACTED> ./deploy.sh'],
+      ['TOKENS_SECRET=12345678 app', 'TOKENS_SECRET=<REDACTED> app'],
+      ['MAX_TOKENS_SECRET=12345678 app', 'MAX_TOKENS_SECRET=<REDACTED> app'],
+      ['MAX_BOT_TOKEN=12345678 app', 'MAX_BOT_TOKEN=<REDACTED> app'],
+      ['MAX_TOKENS_BOT_TOKEN=12345678 app', 'MAX_TOKENS_BOT_TOKEN=<REDACTED> app'],
+      ['MAX_SECRET_TOKENS=12345678 app', 'MAX_SECRET_TOKENS=<REDACTED> app'],
+      ['MAX_API_KEY_TOKENS=12345678 app', 'MAX_API_KEY_TOKENS=<REDACTED> app'],
+      ['client --api-key=12345678 run', 'client --api-key=<REDACTED> run'],
+      [`app --access-token=${FAKE_VALUE} --verbose`, 'app --access-token=<REDACTED> --verbose'],
+      [`curl -H "X-Auth-Token: ${FAKE_VALUE}" https://x.test`, 'curl -H "X-Auth-Token: <REDACTED>" https://x.test'],
+      // What follows the closing quote is part of the same word.
+      [`curl -H "X-Auth-Token: password="${FAKE_VALUE} https://x.test`, 'curl -H "X-Auth-Token: <REDACTED> https://x.test'],
+      [`curl -H "X-Auth-Token: abc"'${FAKE_VALUE}' https://x.test`, 'curl -H "X-Auth-Token: <REDACTED> https://x.test'],
+      // An expansion joined after the quote is part of the word, whatever it holds.
+      ['curl -H "x-api-key: prefix"${KEY:-left&right} https://x.test', 'curl -H "x-api-key: <REDACTED> https://x.test'],
+      ['curl -H "X-Auth-Token: prefix"$(echo${IFS}private-value) https://x.test', 'curl -H "X-Auth-Token: <REDACTED> https://x.test'],
+      ['echo --secret=abc{def --verbose; whoami', 'echo --secret=<REDACTED> --verbose; whoami'],
+      ['echo --secret=${KEY:-left)middle&right}', 'echo --secret=<REDACTED>'],
+    ];
+    for (const [command, expected] of cases) {
+      assert.strictEqual(sanitizeCommand(command), expected);
+    }
+    for (const command of ['llm --max_tokens=4096', 'generate --max-new-tokens=512', 'MAX_THINKING_TOKENS=31999 app',
+      'serve --max_tokens_per_request=4096', 'train --tokenizer=bpe']) {
+      assert.strictEqual(sanitizeCommand(command), command);
+    }
+  })
+)
+  passed++;
+else failed++;
+
+if (
+  test('sanitizeCommand stays linear on long names and many assignments', () => {
+    const start = Date.now();
+    sanitizeCommand('_secret'.repeat(20000));
+    sanitizeCommand('a=b '.repeat(250000));
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 2000, `took ${elapsed} ms`);
+  })
+)
+  passed++;
+else failed++;
+
+if (
   test('sanitizeCommand leaves ordinary commands untouched', () => {
     const commands = [
       'gh secret set DEPLOY_KEY --repo owner/name',
@@ -346,6 +408,159 @@ if (
       const logFile = path.join(homeDir, '.claude', 'cost-tracker.log');
       const logContent = fs.readFileSync(logFile, 'utf8');
       assert.match(logContent, /tool=Bash command=npm publish/);
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  })
+)
+  passed++;
+else failed++;
+
+// POSIX permission bits do not apply on Windows.
+const checkModes = process.platform !== 'win32';
+
+if (
+  test('audit and cost logs are created readable by the owner only (#3846)', () => {
+    if (!checkModes) return;
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-bash-log-'));
+
+    try {
+      for (const [mode, fileName] of [
+        ['audit', 'bash-commands.log'],
+        ['cost', 'cost-tracker.log'],
+      ]) {
+        const result = runHook(mode, { tool_input: { command: 'ls' } }, homeDir);
+        assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+        const logFile = path.join(homeDir, '.claude', fileName);
+        assert.strictEqual(readLogSnapshot(logFile).stat.mode & 0o777, 0o600, fileName);
+        assert.ok(!fs.existsSync(`${logFile}.1`), `${fileName} should not rotate`);
+      }
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  })
+)
+  passed++;
+else failed++;
+
+if (
+  test('an existing group/world-readable log is tightened on the next write (#3846)', () => {
+    if (!checkModes) return;
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-bash-log-'));
+    const logFile = path.join(homeDir, '.claude', 'bash-commands.log');
+
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, '[earlier] git status\n');
+      fs.chmodSync(logFile, 0o664);
+
+      const result = runHook('audit', { tool_input: { command: 'git log' } }, homeDir);
+      assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+      const snapshot = readLogSnapshot(logFile);
+      assert.strictEqual(snapshot.stat.mode & 0o777, 0o600);
+      const logContent = snapshot.content;
+      assert.ok(logContent.startsWith('[earlier] git status\n'), logContent);
+      assert.ok(logContent.includes('git log'), logContent);
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  })
+)
+  passed++;
+else failed++;
+
+if (
+  test('a log at the size cap rotates to .1 and keeps one rotated copy (#3846)', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-bash-log-'));
+    const logFile = path.join(homeDir, '.claude', 'bash-commands.log');
+    const rotated = `${logFile}.1`;
+
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, '[first] generation\n');
+      // Sparse fill keeps the fixture cheap while reporting the full size.
+      fs.truncateSync(logFile, LOG_MAX_BYTES);
+
+      let result = runHook('audit', { tool_input: { command: 'echo second' } }, homeDir);
+      assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+      const previous = readLogSnapshot(rotated);
+      assert.strictEqual(previous.stat.size, LOG_MAX_BYTES);
+      assert.ok(previous.content.startsWith('[first] generation\n'));
+      const fresh = readLogSnapshot(logFile);
+      assert.match(fresh.content, /^\[[^\]]+\] echo second\n$/);
+      if (checkModes) assert.strictEqual(fresh.stat.mode & 0o777, 0o600);
+
+      // Filling the new log again replaces the previous rotated copy.
+      fs.truncateSync(logFile, LOG_MAX_BYTES);
+      result = runHook('audit', { tool_input: { command: 'echo third' } }, homeDir);
+      assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+      assert.ok(readLogSnapshot(rotated).content.includes('echo second'));
+      assert.ok(!fs.existsSync(`${logFile}.2`));
+      assert.match(readLogSnapshot(logFile).content, /^\[[^\]]+\] echo third\n$/);
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  })
+)
+  passed++;
+else failed++;
+
+if (
+  test('a legacy group/world-readable log at the cap rotates to a private .1 (#3846)', () => {
+    if (!checkModes) return;
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-bash-log-'));
+    const logFile = path.join(homeDir, '.claude', 'bash-commands.log');
+
+    try {
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, '[legacy] history\n');
+      fs.truncateSync(logFile, LOG_MAX_BYTES);
+      fs.chmodSync(logFile, 0o664);
+
+      const result = runHook('audit', { tool_input: { command: 'echo next' } }, homeDir);
+      assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+      const previous = readLogSnapshot(`${logFile}.1`);
+      assert.ok(previous.content.startsWith('[legacy] history\n'));
+      assert.strictEqual(previous.stat.mode & 0o777, 0o600);
+      assert.strictEqual(readLogSnapshot(logFile).stat.mode & 0o777, 0o600);
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  })
+)
+  passed++;
+else failed++;
+
+if (
+  test('a failed rotation still records the command (#3846)', () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-bash-log-'));
+    const logFile = path.join(homeDir, '.claude', 'bash-commands.log');
+
+    try {
+      // A non-empty directory at <log>.1 makes the rename fail on every platform.
+      fs.mkdirSync(path.join(`${logFile}.1`, 'blocker'), { recursive: true });
+      fs.writeFileSync(logFile, '[first] generation\n');
+      fs.truncateSync(logFile, LOG_MAX_BYTES);
+
+      const result = runHook('audit', { tool_input: { command: 'echo kept' } }, homeDir);
+      assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+      assert.ok(fs.statSync(`${logFile}.1`).isDirectory());
+      const fd = fs.openSync(logFile, 'r');
+      try {
+        const size = fs.fstatSync(fd).size;
+        assert.ok(size > LOG_MAX_BYTES);
+        const tail = Buffer.alloc(64);
+        const read = fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+        assert.ok(tail.subarray(0, read).toString('utf8').endsWith('echo kept\n'));
+      } finally {
+        fs.closeSync(fd);
+      }
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true });
     }

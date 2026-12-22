@@ -490,6 +490,58 @@ test('qoder native surface ships in npm package', () => {
   assert.ok(packageFiles.has('scripts/hooks/'));
 });
 
+// ── Devin plugin manifest ─────────────────────────────────────────────────────
+console.log('\n=== plugins/devin/.devin-plugin/plugin.json ===\n');
+
+const devinBundleRoot = path.join(repoRoot, 'plugins', 'devin');
+const devinPluginPath = path.join(devinBundleRoot, '.devin-plugin', 'plugin.json');
+const devinPlugin = loadJsonObject(devinPluginPath, 'plugins/devin/.devin-plugin/plugin.json');
+
+test('devin plugin.json name and version match package.json', () => {
+  assert.strictEqual(devinPlugin.name, 'ecc');
+  assert.match(devinPlugin.name, /^[a-z0-9]+(?:[-.][a-z0-9]+)*$/, 'Devin plugin names are lowercase with single - or . separators');
+  assert.strictEqual(devinPlugin.version, expectedVersion);
+});
+
+test('devin manifest lives only in the isolated bundle', () => {
+  // A root .devin-plugin/ would make Devin load the repository root, including
+  // the Claude Code hooks in hooks/hooks.json and rules/README.md.
+  assert.strictEqual(fs.existsSync(path.join(repoRoot, '.devin-plugin')), false, 'Remove the root .devin-plugin/; the Devin manifest belongs in plugins/devin/');
+  assert.strictEqual(devinPlugin.skills, undefined, 'The bundle uses its default skills/ directory; Devin rejects paths outside the plugin');
+});
+
+test('devin plugin only declares supported platforms', () => {
+  assert.ok(Array.isArray(devinPlugin.platforms) && devinPlugin.platforms.length > 0, 'Expected Devin platforms array');
+  for (const platform of devinPlugin.platforms) {
+    assert.ok(['cloud', 'local', 'security'].includes(platform), `Unsupported Devin platform: ${platform}`);
+  }
+});
+
+// ── Antigravity plugin manifest ───────────────────────────────────────────────
+console.log('\n=== .antigravity-plugin/plugin.json ===\n');
+
+const antigravityPluginPath = path.join(repoRoot, '.antigravity-plugin', 'plugin.json');
+const antigravityPlugin = loadJsonObject(antigravityPluginPath, '.antigravity-plugin/plugin.json');
+
+test('antigravity plugin.json version matches package.json', () => {
+  assert.strictEqual(antigravityPlugin.name, 'ecc');
+  assert.strictEqual(antigravityPlugin.version, expectedVersion);
+});
+
+test('antigravity plugin manifest adheres to Antigravity 2.0 discovery specification', () => {
+  assert.strictEqual(typeof antigravityPlugin.name, 'string');
+  assert.strictEqual(typeof antigravityPlugin.description, 'string');
+  assert.ok(fs.existsSync(path.join(repoRoot, '.antigravity-plugin', 'hooks.json')));
+  // MCP is an explicit consent choice; plugin does not bundle forced mcp_config.json
+  assert.strictEqual(fs.existsSync(path.join(repoRoot, '.antigravity-plugin', 'mcp_config.json')), false);
+});
+
+test('antigravity native surface ships in npm package', () => {
+  const packageFiles = new Set(rootPackage.files);
+  assert.ok(packageFiles.has('.antigravity-plugin/'));
+  assert.ok(packageFiles.has('scripts/antigravity/'));
+});
+
 // ── .mcp.json at plugin root ──────────────────────────────────────────────────
 // Per official docs: keep .mcp.json at plugin root, NOT inside .codex-plugin/
 console.log('\n=== .mcp.json (plugin root) ===\n');

@@ -258,6 +258,64 @@ if (process.platform !== 'win32') {
       }
     });
 
+    test('scan rejects truncated observations instead of reporting unavailable usage', () => {
+      const brokenObservations = path.join(tempRoot, 'truncated-observations.jsonl');
+      fs.writeFileSync(brokenObservations, `${JSON.stringify({
+        tool: 'Read', path: path.join(globalSkills, 'active', 'SKILL.md'),
+        timestamp: new Date().toISOString(),
+      })}\n{"tool":`);
+      const result = runBash(scanScript, [], { ...env, SKILL_STOCKTAKE_OBSERVATIONS: brokenObservations });
+      assert.notStrictEqual(result.status, 0, 'A partial observation log must fail visibly');
+      assert.strictEqual(result.stdout, '', 'A failed scan must not publish incomplete inventory');
+      assert.match(result.stderr, /observation|parse error/i);
+    });
+
+    test('scan counts literal backslashes in skill paths without interpreting escape sequences', () => {
+      const skillsDir = path.join(tempRoot, 'backslash-skills');
+      const skillDir = path.join(skillsDir, String.raw`literal\tname\nending`);
+      writeSkill(skillDir, 'backslash-skill');
+      const skillPath = path.join(skillDir, 'SKILL.md');
+      const observationsPath = path.join(tempRoot, 'backslash-observations.jsonl');
+      const observations = [0, 1, 10, 40].map(days => ({
+        tool: 'Read',
+        path: skillPath,
+        timestamp: new Date(Date.now() - days * 86400000).toISOString(),
+      }));
+      fs.writeFileSync(observationsPath, `${observations.map(record => JSON.stringify(record)).join('\n')}\n`);
+      const result = runBash(scanScript, [], {
+        SKILL_STOCKTAKE_GLOBAL_DIR: path.join(tempRoot, 'missing-global'),
+        SKILL_STOCKTAKE_PROJECT_DIR: skillsDir,
+        SKILL_STOCKTAKE_OBSERVATIONS: observationsPath,
+      });
+      assert.strictEqual(result.status, 0, result.stderr);
+      const skills = JSON.parse(result.stdout).skills;
+      assert.strictEqual(skills.length, 1);
+      assert.strictEqual(skills[0].path, skillPath);
+      assert.strictEqual(skills[0].use_7d, 2);
+      assert.strictEqual(skills[0].use_30d, 3);
+    });
+
+    test('scan does not count a newline-delimited path fragment as an observed skill', () => {
+      const skillPath = path.join(globalSkills, 'active', 'SKILL.md');
+      // This is one real file outside the inventory. Its newline is immediately
+      // followed by the complete path of a different, unobserved tracked skill.
+      const unrelatedPath = `${tempRoot}/unrelated\n${skillPath}`;
+      fs.mkdirSync(path.dirname(unrelatedPath), { recursive: true });
+      fs.writeFileSync(unrelatedPath, '# unrelated file\n');
+      const observationsPath = path.join(tempRoot, 'newline-fragment-observations.jsonl');
+      fs.writeFileSync(observationsPath, `${JSON.stringify({
+        tool: 'Read', path: unrelatedPath, timestamp: new Date().toISOString(),
+      })}\n`);
+      assert.notStrictEqual(unrelatedPath, skillPath);
+      assert.ok(fs.statSync(unrelatedPath).isFile());
+      const result = runBash(scanScript, [], { ...env, SKILL_STOCKTAKE_OBSERVATIONS: observationsPath });
+      assert.strictEqual(result.status, 0, result.stderr);
+      const skill = JSON.parse(result.stdout).skills.find(entry => entry.path === skillPath);
+      assert.ok(skill, 'the unobserved skill must remain in the inventory');
+      assert.strictEqual(skill.use_7d, 0);
+      assert.strictEqual(skill.use_30d, 0);
+    });
+
     test('scan preserves exact usage counts and date windows for normal and whitespace paths', () => {
       const observationsPath = path.join(tempRoot, 'matching-observations.jsonl');
       const observedPaths = [path.join(linkedSkill, 'SKILL.md'),
@@ -320,8 +378,82 @@ if (process.platform !== 'win32') {
       assert.strictEqual(result.status, 0, result.stderr);
       assert.deepStrictEqual(JSON.parse(result.stdout).map(skill => skill.path), expectedPaths);
     });
+
+    test('quick diff batches jq calls while comparing cached skill paths', () => {
+      const binDir = path.join(tempRoot, 'jq-bin');
+      const callLog = path.join(tempRoot, 'jq-calls.log');
+      fs.mkdirSync(binDir);
+      fs.writeFileSync(callLog, '');
+      const jqResult = spawnSync('bash', ['-c', 'command -v jq'], { encoding: 'utf8' });
+      assert.strictEqual(jqResult.status, 0, jqResult.stderr);
+      const realJq = jqResult.stdout.trim();
+      assert.ok(path.isAbsolute(realJq), 'Resolve real jq before overriding PATH');
+      fs.writeFileSync(path.join(binDir, 'jq'), [
+        '#!/usr/bin/env bash',
+        'printf "%s\\n" jq >> "$ECC_TEST_JQ_CALLS"',
+        'exec "$ECC_TEST_REAL_JQ" "$@"',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      fs.writeFileSync(resultsPath, JSON.stringify({
+        evaluated_at: '2099-01-01T00:00:00Z',
+        skills: [
+          ...expectedPaths.map(skillPath => ({ path: skillPath, mtime: '2000-01-01T00:00:00Z' })),
+          // Legacy arrays can repeat a path. The first evaluation still wins.
+          { path: expectedPaths[0], mtime: fs.statSync(expectedPaths[0]).mtime.toISOString().replace(/\.\d{3}Z$/, 'Z') },
+        ],
+      }));
+      const result = runBash(quickDiffScript, [resultsPath], {
+        ...env,
+        PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+        ECC_TEST_JQ_CALLS: callLog,
+        ECC_TEST_REAL_JQ: realJq,
+      });
+      assert.strictEqual(result.status, 0, result.stderr);
+      const output = JSON.parse(result.stdout);
+      assert.deepStrictEqual(output.map(skill => skill.path), expectedPaths);
+      assert.ok(output.every(skill => skill.is_new === false));
+      const calls = fs.readFileSync(callLog, 'utf8').split('\n').filter(Boolean).length;
+      assert.ok(calls <= 2, `Expected at most 2 jq calls for 12 cached skills, got ${calls}`);
+    });
   } catch (error) {
     console.log(`  ✗ ordering fixture setup: ${error.message}`);
+    failed++;
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+}
+
+if (process.platform !== 'win32') {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ecc-stocktake-large-'));
+  try {
+    const projectSkills = path.join(tempRoot, 'project', '.claude', 'skills');
+    const description = 'Synthetic skill used to exceed the per-argument size limit. '.repeat(10).trim();
+    const names = Array.from({ length: 300 }, (_, index) => `skill-${String(index).padStart(3, '0')}`);
+    for (const name of names) {
+      const skillDir = path.join(projectSkills, name);
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(skillDir, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: ${description}\n---\n# ${name}\n`,
+      );
+    }
+    const env = {
+      SKILL_STOCKTAKE_GLOBAL_DIR: path.join(tempRoot, 'missing-global'),
+      SKILL_STOCKTAKE_PROJECT_DIR: projectSkills,
+      SKILL_STOCKTAKE_OBSERVATIONS: path.join(tempRoot, 'missing-observations.jsonl'),
+    };
+
+    test('scan emits an inventory larger than the 128 KiB per-argument limit', () => {
+      const result = runBash(scanScript, [], env);
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.ok(Buffer.byteLength(result.stdout) > 128 * 1024, 'fixture must exceed one argv entry');
+      const output = JSON.parse(result.stdout);
+      assert.strictEqual(output.scan_summary.project.count, names.length);
+      assert.deepStrictEqual(output.skills.map(skill => skill.name), names);
+      assert.ok(output.skills.every(skill => skill.description === description));
+    });
+  } catch (error) {
+    console.log(`  ✗ large inventory fixture setup: ${error.message}`);
     failed++;
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
